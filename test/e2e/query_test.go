@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chromedp/cdproto/network"
 	"github.com/chromedp/chromedp"
@@ -644,8 +645,10 @@ type fakeMetricSample struct {
 func newSample(s fakeMetricSample) model.Sample {
 	return model.Sample{
 		Metric: map[model.LabelName]model.LabelValue{
-			"__name__": "my_fake_metric",
-			"instance": model.LabelValue(s.label),
+			"__name__":          "my_fake_metric",
+			"pg_cluster":        "baremetal-cluster-another",
+			"beacon_project_id": "prj_JDqkNn94Xyvmi19T",
+			"state":             model.LabelValue(s.label),
 		},
 		Value:     model.SampleValue(s.value),
 		Timestamp: model.TimeFromUnixNano(s.timestampUnixNano),
@@ -2515,4 +2518,95 @@ func TestChainDeduplication(t *testing.T) {
 			{Metric: map[model.LabelName]model.LabelValue{"tenant_id": "default-tenant"}, Value: 15},
 		},
 	)
+}
+
+func TestGrpcQueryRange_InvalidUTF8(t *testing.T) {
+	t.Parallel()
+
+	e, err := e2e.NewDockerEnvironment("grpc-api-range")
+	testutil.Ok(t, err)
+	t.Cleanup(e2ethanos.CleanScenario(t, e))
+
+	promConfig := e2ethanos.DefaultPromConfig("p1", 0, "", "")
+	prom, sidecar := e2ethanos.NewPrometheusWithSidecar(e, "p1", promConfig, "", e2ethanos.DefaultPrometheusImage(), "")
+	testutil.Ok(t, e2e.StartAndWaitReady(prom, sidecar))
+
+	endpoints := []string{
+		sidecar.InternalEndpoint("grpc"),
+	}
+	querier := e2ethanos.
+		NewQuerierBuilder(e, "1", endpoints...).
+		Init()
+	testutil.Ok(t, err)
+	testutil.Ok(t, e2e.StartAndWaitReady(querier))
+
+	now := time.Date(2025, time.October, 3, 11, 31, 01, 0, time.UTC)
+	samples := []fakeMetricSample{}
+	for _, state := range []string{"active", "idle", "disabled", "fastpath function call", "idle in transaction", "idle in transaction (aborted)"} {
+		ts := now
+		for range 1000 {
+			samples = append(samples, fakeMetricSample{
+				label:             state,
+				value:             1,
+				timestampUnixNano: ts.UnixNano(),
+			})
+			ts = ts.Add(15 * time.Second)
+		}
+	}
+
+	ctx := context.Background()
+	testutil.Ok(t, synthesizeFakeMetricSamples(ctx, prom, samples))
+
+	grpcConn, err := grpc.NewClient(querier.Endpoint("grpc"), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	testutil.Ok(t, err)
+	queryClient := querypb.NewQueryClient(grpcConn)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Minute)
+	defer cancel()
+	err = runutil.Retry(5*time.Second, ctx.Done(), func() error {
+		result, err := queryClient.QueryRange(ctx, &querypb.QueryRangeRequest{
+			Query:            "my_fake_metric",
+			StartTimeSeconds: now.Unix(),
+			EndTimeSeconds:   now.Add(3 * time.Hour).Unix(),
+			IntervalSeconds:  15,
+		})
+
+		if err != nil {
+			return err
+		}
+
+		var warnings string
+		var series []*prompb_copy.TimeSeries
+		for {
+			msg, err := result.Recv()
+			if err == io.EOF {
+				break
+			}
+
+			s := msg.GetTimeseries()
+			if s != nil {
+				series = append(series, s)
+			}
+			w := msg.GetWarnings()
+			if w != "" {
+				warnings = w
+			}
+		}
+		if warnings != "" {
+			return fmt.Errorf("got warnings, expected none")
+		}
+
+		for _, ss := range series {
+			for _, l := range ss.Labels {
+				if !utf8.ValidString(l.Name) {
+					t.Errorf("found invalid UTF8: %q", l.Name)
+				}
+				if !utf8.ValidString(l.Value) {
+					t.Errorf("found invalid UTF8: %q", l.Value)
+				}
+			}
+		}
+		return nil
+	})
+	testutil.Ok(t, err)
 }

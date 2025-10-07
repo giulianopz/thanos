@@ -77,11 +77,11 @@ func DefaultAlertmanagerImage() string {
 // DefaultImage returns the local docker image to use to run Thanos.
 func DefaultImage() string {
 	// Get the Thanos image from the THANOS_IMAGE env variable.
-	if os.Getenv("THANOS_IMAGE") != "" {
-		return os.Getenv("THANOS_IMAGE")
-	}
+	//if os.Getenv("THANOS_IMAGE") != "" {
+	//	return os.Getenv("THANOS_IMAGE")
+	//}
 
-	return "thanos"
+	return "thanosio/thanos:main-2025-09-25-d997eed"
 }
 
 func defaultPromHttpConfig() string {
